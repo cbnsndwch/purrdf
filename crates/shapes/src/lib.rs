@@ -59,6 +59,7 @@ pub mod product;
 pub mod product_fixture;
 pub mod provenance;
 pub mod pydantic;
+pub mod read_trace;
 pub mod report;
 pub(crate) mod result_annotations;
 pub mod rules;

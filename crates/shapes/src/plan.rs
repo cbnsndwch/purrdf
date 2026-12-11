@@ -939,6 +939,10 @@ impl<'a> ShapePlan<'a> {
         data: &ShaclData,
         slot: UniqueSlot,
     ) -> Result<&'a UniqueGroups, String> {
+        // A grouping is built once from the declaring shape's whole target set
+        // and consulted by every focus node, and its verdict for one node depends
+        // on every other target's values.
+        data.trace_everything("a sh:uniqueValuesFor grouping was consulted");
         let cell = self
             .binding
             .unique_values

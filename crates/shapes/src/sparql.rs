@@ -769,6 +769,14 @@ thread_local! {
 pub(crate) trait FocusGraphSource {
     /// The frozen graph behind this view, when there is one.
     fn focus_graph(&self) -> Option<&Arc<RdfDataset>>;
+
+    /// Tell a read sink installed on this view that a query is about to run over
+    /// it. A query can read the clock, entropy, a remote source or a host
+    /// function, can stop on a deadline, and can depend on row order and on plans
+    /// cached from other queries, none of which a set of patterns describes; so a
+    /// query is recorded as a read of everything. Nothing to do for a carrier
+    /// that takes no sink.
+    fn trace_query(&self) {}
 }
 
 impl FocusGraphSource for Arc<RdfDataset> {
@@ -1215,6 +1223,9 @@ impl AmbientScopes {
         prebinding: ShaclPrebinding,
         bnode_mint_prefix: Option<&'a str>,
     ) -> QueryOptions<'a> {
+        // Every query this crate runs builds its options here, once, before it
+        // is evaluated.
+        dataset.trace_query();
         let functions = self.functions();
         // The graph THIS query is reading, handed to any expression-bodied
         // function it calls (SHACL 1.2 SPARQL Extensions §7.3). Per-query, so a

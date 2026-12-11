@@ -203,6 +203,8 @@ impl ShaclData {
     /// whole graph, and reused by every later one; a shapes graph with none never
     /// pays for it.
     pub(crate) fn graph_nodes(&self) -> &[TermId] {
+        // Shared by every consultation, and built from a scan of every row.
+        self.trace_everything("the node set of the data graph was read");
         self.graph_nodes.get_or_init(|| {
             let mut seen = ::purrdf_rdf::IdSet::default();
             let mut nodes: Vec<TermId> = Vec::new();
@@ -216,6 +218,51 @@ impl ShaclData {
             }
             nodes.into_boxed_slice()
         })
+    }
+
+    /// Report every read of this holder's views to `sink` until the returned
+    /// guards are dropped ([`ShaclDatasetView::install_read_sink`]): the Core
+    /// view, and the SPARQL view when it is a different one.
+    ///
+    /// # Errors
+    /// When either view already has a sink installed.
+    pub fn install_read_sink(
+        &self,
+        sink: &Arc<dyn crate::read_trace::ReadSink>,
+    ) -> Result<[Option<crate::read_trace::ReadSinkGuard<'_>>; 2], String> {
+        let busy = || "a read sink is already installed on this validation's data view".to_owned();
+        let core = self
+            .core
+            .install_read_sink(Arc::clone(sink))
+            .ok_or_else(busy)?;
+        let sparql = if Arc::ptr_eq(&self.core, &self.sparql) {
+            None
+        } else {
+            Some(
+                self.sparql
+                    .install_read_sink(Arc::clone(sink))
+                    .ok_or_else(busy)?,
+            )
+        };
+        Ok([Some(core), sparql])
+    }
+
+    /// Tell a read sink installed on this holder's views that a read no pattern
+    /// describes was made.
+    pub(crate) fn trace_everything(&self, reason: &'static str) {
+        self.core.trace_everything(reason);
+        if !Arc::ptr_eq(&self.core, &self.sparql) {
+            self.sparql.trace_everything(reason);
+        }
+    }
+
+    /// Repeat, for a read sink installed on the Core view, the dictionary lookups
+    /// the class-membership view made when it was built: the two vocabulary terms
+    /// every class answer depends on.
+    pub(crate) fn trace_class_vocabulary(&self) {
+        use crate::data_view::ShaclRead as _;
+        let _ = self.core.term_id_by_iri(crate::model::rdf::TYPE);
+        let _ = self.core.term_id_by_iri(crate::model::rdfs::SUB_CLASS_OF);
     }
 
     /// Whether `node` is a NODE of the Core data graph (see

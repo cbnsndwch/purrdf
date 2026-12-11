@@ -1329,11 +1329,8 @@ fn evaluate_shape_focus_nodes(
     )
 }
 
-fn finish_report(
-    mut results: Vec<crate::report::ValidationResult>,
-    shapes: &Shapes,
-) -> ValidationReport {
-    let disallows = &shapes.validation_options.conformance_disallows;
+/// Order `results` canonically, by their full serialized identity.
+fn sort_results(results: &mut [crate::report::ValidationResult]) {
     // Deterministic sort key: (focus_node, component, source_shape, path, value,
     // message, severity, result annotations). The message, severity and annotation
     // tiebreakers make the ordering TOTAL: two results that agree on the first five components (e.g. several
@@ -1358,6 +1355,14 @@ fn finish_report(
         )
     };
     results.sort_by_cached_key(sort_key);
+}
+
+fn finish_report(
+    mut results: Vec<crate::report::ValidationResult>,
+    shapes: &Shapes,
+) -> ValidationReport {
+    let disallows = &shapes.validation_options.conformance_disallows;
+    sort_results(&mut results);
     // Every shapes graph a validation runs over met every syntax rule the loader
     // enforces; an empty `sh:in` / `sh:xone` list is a mandatory lint diagnostic, not an
     // ill-formedness (see `ValidationReport::shapes_graph_well_formed`).
@@ -2007,6 +2012,125 @@ impl PreparedValidator {
             )?);
         }
         Ok(finish_report(all_results, &self.shapes))
+    }
+
+    /// [`Self::validate`], with the data-graph reads behind every result.
+    ///
+    /// Each `(shape, focus node)` pair is evaluated on the calling thread with a
+    /// [`ReadRecorder`](crate::read_trace::ReadRecorder) installed on this
+    /// binding's views, and the reads are split three ways (see
+    /// [`TracedValidation`](crate::read_trace::TracedValidation)): the
+    /// binding's dictionary lookups, which every result depends on; each shape's
+    /// target resolution; and each pair's own evaluation. The identities the
+    /// shapes graph names are resolved again and the focus nodes are resolved
+    /// from the target declarations, both under the recorder, rather than read
+    /// from the state [`PreparedShapes::bind`] cached, so no read that state
+    /// stands for is missing from a trace.
+    ///
+    /// A read that a set of patterns cannot describe is recorded as "read
+    /// everything" ([`ReadTrace::everything`](crate::read_trace::ReadTrace::everything)
+    /// names the reason): any SPARQL query, any node expression that reads, a
+    /// `sh:uniqueValuesFor` grouping, a `sh:targetWhere` scan, a materialized
+    /// dataset, and planner statistics. Every trace of a validation that runs
+    /// under governors or under the rules entailment regime is "read
+    /// everything": a governed run can stop on a deadline, and an entailed data
+    /// graph is derived from the whole asserted one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate`], and when a read sink is already installed on one
+    /// of this binding's views (a traced validation is running on it).
+    pub fn validate_traced(&self) -> Result<crate::read_trace::TracedValidation, String> {
+        use crate::read_trace::{
+            ReadRecorder, ReadSink, TracedFocus, TracedShape, TracedValidation,
+        };
+
+        let recorder = Arc::new(ReadRecorder::default());
+        let sink: Arc<dyn ReadSink> = Arc::clone(&recorder) as Arc<dyn ReadSink>;
+        let _installed = self.data.install_read_sink(&sink)?;
+        let governors = crate::sparql::current_governors();
+        let unbounded = if governors.is_some() {
+            Some("the validation ran under governors")
+        } else if self.shapes.rules.entailment {
+            Some("the data graph was entailed by SHACL rules")
+        } else {
+            None
+        };
+
+        // Stage 1 again, under the recorder: the link check, the class view's
+        // vocabulary and every identity the lowering names.
+        check_links(&self.data, &self.shapes).map_err(|error| error.to_string())?;
+        self.data.trace_class_vocabulary();
+        let bound = BoundShapes::bind_untargeted(
+            &self.data,
+            Arc::clone(&self.bound.lowered),
+            Arc::clone(&self.bound.classes),
+            &self.shapes.validation_options.conformance_disallows,
+        );
+        let mut binding = recorder.take();
+        if let Some(reason) = unbounded {
+            binding.record_everything(reason);
+        }
+
+        let bound_functions = crate::sparql::bind_in_current_env(&self.shapes.functions)?;
+        let _function_scope = crate::sparql::enter_function_scope(Arc::clone(&bound_functions));
+        let _aggregate_scope =
+            crate::sparql::enter_aggregate_scope(Arc::clone(&self.shapes.aggregates));
+        let _governor_scope = governors
+            .as_ref()
+            .map(|governors| crate::sparql::enter_governor_scope(Arc::clone(governors)));
+
+        let mut all_results = Vec::new();
+        let mut shapes = Vec::new();
+        for (position, shape) in self.shapes.node_shapes.iter().enumerate() {
+            if shape.deactivated {
+                continue;
+            }
+            let plan = bound.plan(shape, position)?;
+            let focus_nodes = resolve_focus_nodes(
+                &self.data,
+                &shape.id,
+                &shape.targets,
+                bound.binding(),
+                bound.classes(),
+            )?;
+            let mut targets = recorder.take();
+            if let Some(reason) = unbounded {
+                targets.record_everything(reason);
+            }
+            let mut traced = Vec::with_capacity(focus_nodes.len());
+            for focus in &focus_nodes {
+                crate::sparql::poll_between_evaluations(governors.as_deref())?;
+                let mut results = crate::constraints::validate_shape_with_plan_at(
+                    &self.data,
+                    focus,
+                    self.shapes.box_role_vocab.as_ref(),
+                    plan,
+                )?;
+                sort_results(&mut results);
+                let focus = focus.to_term(self.data.core_view());
+                let mut trace = recorder.take();
+                if let Some(reason) = unbounded {
+                    trace.record_everything(reason);
+                }
+                all_results.extend(results.iter().cloned());
+                traced.push(TracedFocus {
+                    focus,
+                    results,
+                    trace,
+                });
+            }
+            shapes.push(TracedShape {
+                shape: shape.id.clone(),
+                targets,
+                focus_nodes: traced,
+            });
+        }
+        Ok(TracedValidation {
+            report: finish_report(all_results, &self.shapes),
+            binding,
+            shapes,
+        })
     }
 
     /// Validate only the supplied candidate focus nodes that match each shape's

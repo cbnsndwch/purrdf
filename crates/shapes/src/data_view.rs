@@ -17,6 +17,8 @@ use ::purrdf_rdf::{
 };
 use purrdf_core::SmallVec;
 
+use crate::read_trace::{ReadSink, ReadSinkGuard, TermLookup, TraceGraph, TraceSlot};
+
 /// Native term lookup used by SHACL traversal, without an owned RDF row boundary.
 /// Implementations preserve one validation-local `TermId` namespace.
 pub trait ShaclRead: DatasetView<Id = TermId, ReadError = Infallible> + Sync {
@@ -322,9 +324,93 @@ pub struct ShaclDatasetView {
     /// it ([`Self::with_extra_terms`]), as source 0 of that composite; `None` for
     /// every other view.
     wrapped_delta: Option<Arc<DeltaDatasetView>>,
+    /// The slot of the installed [`ReadSink`](crate::read_trace::ReadSink) (see
+    /// [`Self::install_read_sink`]). Empty until a sink is first installed or a
+    /// view is derived from this one, so a view nobody traces allocates nothing
+    /// for it; shared with every view derived from this one.
+    trace: OnceLock<Arc<TraceSlot>>,
 }
 
 impl ShaclDatasetView {
+    /// Report every read this view answers to `sink` until the returned guard is
+    /// dropped: each quad-pattern probe, each dictionary lookup, and each read no
+    /// pattern describes. `None` when a sink is installed already, so two
+    /// recordings never share one view.
+    ///
+    /// A view derived from this one by adding terms shares the slot, so it
+    /// reports to the same sink, with itself as the reporting view. A view no
+    /// sink was ever installed on pays one atomic load per read and allocates
+    /// nothing.
+    pub fn install_read_sink(&self, sink: Arc<dyn ReadSink>) -> Option<ReadSinkGuard<'_>> {
+        self.trace_slot().install(sink)
+    }
+
+    /// The slot, allocated on first use.
+    fn trace_slot(&self) -> &Arc<TraceSlot> {
+        self.trace.get_or_init(Arc::default)
+    }
+
+    /// The installed sink, if any: one atomic load when no slot was ever made.
+    #[inline]
+    fn read_sink(&self) -> Option<Arc<dyn ReadSink>> {
+        self.trace.get()?.sink()
+    }
+
+    /// Whether a [`ReadSink`](crate::read_trace::ReadSink) is installed.
+    #[inline]
+    pub(crate) fn is_traced(&self) -> bool {
+        self.trace.get().is_some_and(|slot| slot.is_active())
+    }
+
+    /// Tell the installed sink, if any, about a logical probe of this view that
+    /// an earlier read already answered (a cached result consulted again).
+    #[inline]
+    pub(crate) fn trace_probe(
+        &self,
+        s: Option<TermId>,
+        p: Option<TermId>,
+        o: Option<TermId>,
+        g: GraphMatch,
+    ) {
+        if let Some(sink) = self.read_sink() {
+            sink.probe(self, s, p, o, g);
+        }
+    }
+
+    /// Tell the installed sink, if any, about a dictionary lookup.
+    #[inline]
+    fn trace_lookup(&self, term: TermLookup<'_>, found: bool) {
+        if let Some(sink) = self.read_sink() {
+            sink.term_lookup(self, term, found);
+        }
+    }
+
+    /// Tell the installed sink, if any, that a read no pattern describes was made.
+    #[inline]
+    pub(crate) fn trace_everything(&self, reason: &'static str) {
+        if let Some(sink) = self.read_sink() {
+            sink.everything(reason);
+        }
+    }
+
+    /// The graph of the source dataset a probe naming `graph` reads, or `None`
+    /// when this view answers such a probe empty whatever the source holds.
+    pub(crate) fn read_graph(&self, graph: GraphMatch) -> Option<TraceGraph> {
+        if !self.graph_allowed(graph) {
+            return None;
+        }
+        Some(match self.source_graph(graph) {
+            GraphMatch::Any => TraceGraph::Any,
+            GraphMatch::Default => TraceGraph::Default,
+            GraphMatch::Named(id) => TraceGraph::Named(self.resident_value(id)),
+        })
+    }
+
+    /// The value of a term this view holds.
+    pub(crate) fn resident_value(&self, id: TermId) -> TermValue {
+        self.term_value(id).expect("a resident term resolves")
+    }
+
     /// Borrow one immutable native dataset, preserving its graphs and local IDs.
     #[must_use]
     pub fn native(source: Arc<RdfDataset>) -> Self {
@@ -440,6 +526,7 @@ impl ShaclDatasetView {
             materialized: OnceLock::new(),
             materializations: AtomicUsize::new(0),
             wrapped_delta: None,
+            trace: OnceLock::new(),
         }
     }
 
@@ -508,6 +595,8 @@ impl ShaclDatasetView {
                 .expect("the retained source's graph term stays interned")
         });
         view.wrapped_delta = wrapped_delta;
+        // The derived view reads the same rows, so it reports to the same sink.
+        view.trace = OnceLock::from(Arc::clone(self.trace_slot()));
         Ok(view)
     }
 
@@ -549,6 +638,9 @@ impl ShaclDatasetView {
     /// calls this method. Native unprojected views return their original `Arc`.
     #[must_use]
     pub fn materialized(&self) -> &Arc<RdfDataset> {
+        // The owned dataset is read outside this view, so no later read of it is
+        // reported: asking for it is a read of everything.
+        self.trace_everything("the materialized dataset was requested");
         if let Source::Native(source) = &self.source
             && !self.projected
             && self.selected_graph.is_none()
@@ -621,6 +713,9 @@ impl ShaclDatasetView {
         o: Option<TermId>,
         g: GraphMatch,
     ) -> impl Iterator<Item = QuadIds> + '_ + use<'_> {
+        // Reported before the iterator exists, so a consumer that stops at the
+        // first row has still recorded the whole pattern.
+        self.trace_probe(s, p, o, g);
         let source_graph = self.source_graph(g);
         let allowed = self.graph_allowed(g);
         let native_selection =
@@ -914,6 +1009,26 @@ impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Either<A, B> 
     }
 }
 
+impl ShaclDatasetView {
+    /// The dictionary lookup behind [`DatasetView::term_id_by_value`], without
+    /// the report to the installed sink.
+    fn term_id_by_value_unreported(&self, value: &TermValue) -> Option<TermId> {
+        match &self.source {
+            Source::Native(source) => source.as_ref().term_id_by_value(value),
+            Source::Composite(dense) => dense
+                .source
+                .term_id_by_value(value)
+                .unwrap()
+                .map(|id| dense.id(id)),
+            Source::Delta(dense) => dense
+                .source
+                .term_id_by_value(value)
+                .unwrap()
+                .map(|id| dense.id(id)),
+        }
+    }
+}
+
 impl DatasetView for ShaclDatasetView {
     type Id = TermId;
     type ReadError = Infallible;
@@ -939,19 +1054,9 @@ impl DatasetView for ShaclDatasetView {
         self.quads_for_pattern_with_plan(&plan, s, p, o, g)
     }
     fn term_id_by_value(&self, value: &TermValue) -> Result<Option<Self::Id>, Self::ReadError> {
-        Ok(match &self.source {
-            Source::Native(source) => source.as_ref().term_id_by_value(value),
-            Source::Composite(dense) => dense
-                .source
-                .term_id_by_value(value)
-                .unwrap()
-                .map(|id| dense.id(id)),
-            Source::Delta(dense) => dense
-                .source
-                .term_id_by_value(value)
-                .unwrap()
-                .map(|id| dense.id(id)),
-        })
+        let found = self.term_id_by_value_unreported(value);
+        self.trace_lookup(TermLookup::Value(value), found.is_some());
+        Ok(found)
     }
     fn capabilities(&self) -> RdfStoreCapabilities {
         match &self.source {
@@ -979,6 +1084,7 @@ impl DatasetView for ShaclDatasetView {
         if self.projected || self.statements_projected {
             return None;
         }
+        self.trace_everything("the row count was read");
         match &self.source {
             Source::Native(source) => {
                 Some(u64::try_from(source.quad_count()).expect("resident row count fits u64"))
@@ -1001,6 +1107,9 @@ impl DatasetView for ShaclDatasetView {
             return u64::try_from(self.quads_for_pattern(s, p, o, g).count())
                 .expect("resident row count fits u64");
         }
+        // An index-run bound, not a count of the rows the pattern matches: it is
+        // not a function of that row set alone.
+        self.trace_everything("a cardinality estimate was read");
         let source_graph = self.source_graph(g);
         let asserted = match &self.source {
             Source::Native(source) => source.cardinality_estimate(s, p, o, source_graph),
@@ -1031,6 +1140,7 @@ impl DatasetView for ShaclDatasetView {
         asserted.saturating_add(overlays)
     }
     fn stats_fingerprint(&self) -> u64 {
+        self.trace_everything("the statistics fingerprint was read");
         let source = match &self.source {
             Source::Native(source) => source.stats_fingerprint(),
             Source::Composite(dense) => dense.source.stats_fingerprint(),
@@ -1047,6 +1157,7 @@ impl DatasetView for ShaclDatasetView {
             ^ (u64::from(self.statements_projected) << 63)
     }
     fn term_count(&self) -> u64 {
+        self.trace_everything("the term count was read");
         match &self.source {
             Source::Native(source) => source.term_count(),
             Source::Composite(dense) => {
@@ -1056,6 +1167,9 @@ impl DatasetView for ShaclDatasetView {
         }
     }
     fn reifier_quads(&self) -> impl Iterator<Item = QuadIds> + '_ {
+        if !self.statements_projected {
+            self.trace_everything("the reifier table was read");
+        }
         self.raw_reifiers().take(if self.statements_projected {
             0
         } else {
@@ -1063,6 +1177,9 @@ impl DatasetView for ShaclDatasetView {
         })
     }
     fn annotation_quads(&self) -> impl Iterator<Item = QuadIds> + '_ {
+        if !self.statements_projected {
+            self.trace_everything("the annotation table was read");
+        }
         self.raw_annotations().take(if self.statements_projected {
             0
         } else {
@@ -1078,6 +1195,9 @@ impl DatasetView for ShaclDatasetView {
             .map(|q| (q.p, q.o, q.g))
     }
     fn named_graphs(&self) -> impl Iterator<Item = TermId> + '_ {
+        if !(self.projected || self.selected_graph.is_some()) {
+            self.trace_everything("the named-graph list was read");
+        }
         let graphs = match &self.source {
             Source::Native(source) => Either::Left(source.named_graphs()),
             Source::Composite(dense) => {
@@ -1104,14 +1224,18 @@ impl ShaclRead for ShaclDatasetView {
         }
     }
     fn term_id_by_iri(&self, iri: &str) -> Option<TermId> {
-        match &self.source {
-            Source::Native(source) => source.term_id_by_iri(iri),
-            _ => self.term_id_by_value(&TermValue::iri(iri)).unwrap(),
-        }
+        let Source::Native(source) = &self.source else {
+            return self.term_id_by_value(&TermValue::iri(iri)).unwrap();
+        };
+        let found = source.term_id_by_iri(iri);
+        self.trace_lookup(TermLookup::Iri(iri), found.is_some());
+        found
     }
     fn term_id_by_blank(&self, label: &str, scope: BlankScope) -> Option<TermId> {
         if let Source::Native(source) = &self.source {
-            return source.term_id_by_blank(label, scope);
+            let found = source.term_id_by_blank(label, scope);
+            self.trace_lookup(TermLookup::Blank { label, scope }, found.is_some());
+            return found;
         }
         self.term_id_by_value(&TermValue::Blank {
             label: label.to_owned(),
@@ -1127,7 +1251,17 @@ impl ShaclRead for ShaclDatasetView {
         direction: Option<RdfTextDirection>,
     ) -> Option<TermId> {
         if let Source::Native(source) = &self.source {
-            return source.term_id_by_literal(lexical, datatype, language, direction);
+            let found = source.term_id_by_literal(lexical, datatype, language, direction);
+            self.trace_lookup(
+                TermLookup::Literal {
+                    lexical,
+                    datatype,
+                    language,
+                    direction,
+                },
+                found.is_some(),
+            );
+            return found;
         }
         self.term_id_by_value(&TermValue::Literal {
             lexical_form: lexical.to_owned(),
@@ -1139,7 +1273,9 @@ impl ShaclRead for ShaclDatasetView {
     }
     fn term_id_by_triple(&self, s: TermId, p: TermId, o: TermId) -> Option<TermId> {
         if let Source::Native(source) = &self.source {
-            return source.term_id_by_triple(s, p, o);
+            let found = source.term_id_by_triple(s, p, o);
+            self.trace_lookup(TermLookup::Triple { s, p, o }, found.is_some());
+            return found;
         }
         self.term_id_by_value(&TermValue::Triple {
             s: TermBox::new(crate::term::term_id_to_native(self, s).to_term_value()),

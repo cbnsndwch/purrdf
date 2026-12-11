@@ -313,7 +313,59 @@ impl ClassMembershipView {
             .chain(self.derived_subjects(class))
     }
 
+    /// The frozen index, reported to an installed read sink as the two scans it
+    /// was built from: the index is shared by every consultation, so each one
+    /// has to carry the reads of the build.
     fn index(&self) -> Option<&ClassMembershipIndex> {
+        if self.base.is_traced()
+            && let Some(rdf_type) = self.rdf_type
+        {
+            self.base
+                .trace_probe(None, Some(rdf_type), None, GraphMatch::Default);
+            if let Some(subclass_of) = self.subclass_of {
+                self.base
+                    .trace_probe(None, Some(subclass_of), None, GraphMatch::Default);
+            }
+        }
+        self.index_unreported()
+    }
+
+    /// Report to an installed read sink the reads that decide the proper
+    /// ancestors of `class`: the outgoing `rdfs:subClassOf` edges of `class` and
+    /// of every class those edges reach.
+    ///
+    /// The frozen index answers ancestry from memory, so a consultation that
+    /// reports only this is as complete as the walk the index replaced, and
+    /// narrower than the two whole-graph scans the index was built from.
+    fn trace_ancestry(&self, index: Option<&ClassMembershipIndex>, class: TermId) {
+        let Some(subclass_of) = self.subclass_of else {
+            return;
+        };
+        let ancestors = index.map_or(&[][..], |index| index.proper_ancestors(class));
+        for &node in std::iter::once(&class).chain(ancestors) {
+            self.base
+                .trace_probe(Some(node), Some(subclass_of), None, GraphMatch::Default);
+        }
+    }
+
+    /// Report, for an installed read sink, the ancestry reads of every asserted
+    /// type of `subject` (see [`Self::trace_ancestry`]).
+    fn trace_subject_ancestry(&self, index: Option<&ClassMembershipIndex>, subject: TermId) {
+        if !self.base.is_traced() {
+            return;
+        }
+        let Some(rdf_type) = self.rdf_type else {
+            return;
+        };
+        for quad in
+            self.base
+                .quads_for_pattern(Some(subject), Some(rdf_type), None, GraphMatch::Default)
+        {
+            self.trace_ancestry(index, quad.o);
+        }
+    }
+
+    fn index_unreported(&self) -> Option<&ClassMembershipIndex> {
         let rdf_type = self.rdf_type?;
         if self.subclass_of.is_none() && self.supplement.is_none() {
             return None;
@@ -354,7 +406,9 @@ impl ClassMembershipView {
     }
 
     fn has_derived_membership(&self, subject: TermId, class: TermId) -> bool {
-        let (Some(rdf_type), Some(index)) = (self.rdf_type, self.index()) else {
+        let index = self.index_unreported();
+        self.trace_subject_ancestry(index, subject);
+        let (Some(rdf_type), Some(index)) = (self.rdf_type, index) else {
             return false;
         };
         self.base
@@ -369,7 +423,9 @@ impl ClassMembershipView {
     }
 
     fn derived_types(&self, subject: TermId) -> MergedTypes<'_> {
-        let (Some(rdf_type), Some(index)) = (self.rdf_type, self.index()) else {
+        let index = self.index_unreported();
+        self.trace_subject_ancestry(index, subject);
+        let (Some(rdf_type), Some(index)) = (self.rdf_type, index) else {
             return MergedTypes::empty();
         };
         let mut direct: SmallVec<[TermId; 4]> = self
@@ -691,6 +747,10 @@ impl crate::sparql::FocusGraphSource for ClassMembershipView {
     /// this one gives.
     fn focus_graph(&self) -> Option<&Arc<RdfDataset>> {
         Some(self.base.materialized())
+    }
+
+    fn trace_query(&self) {
+        self.base.trace_everything("a SPARQL query was evaluated");
     }
 }
 

@@ -1539,6 +1539,15 @@ pub(crate) fn eval_planned_node_expr_in_scope(
     guard: &mut RecursionGuard,
     scope: Scope<'_>,
 ) -> Result<Vec<Term>, String> {
+    // A node expression can take the first rows of an unordered sequence, scan
+    // every instance of a class, or call a query, so its reads are not recorded
+    // as patterns. The forms that read nothing are exempt.
+    if !matches!(
+        expr,
+        NodeExpr::Constant(_) | NodeExpr::This | NodeExpr::Empty | NodeExpr::List(_)
+    ) {
+        store.trace_everything("a node expression was evaluated");
+    }
     guard.enter_node_expr()?;
     // Capture, unwind one level, THEN propagate: an early `?` here would leave
     // the structural counter permanently raised for the rest of the evaluation.
